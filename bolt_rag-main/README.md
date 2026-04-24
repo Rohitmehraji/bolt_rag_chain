@@ -1,210 +1,54 @@
-# RAG Question Answer System
+# FastAPI RAG App (Upload + Query)
 
-A FastAPI-based question-answer system that uses RAG (Retrieval-Augmented Generation) to provide intelligent responses based on pre-loaded business documents.
+This repository is now a working end-to-end RAG system with:
+- document upload (`.pdf`, `.txt`, `.md`, `.csv`)
+- chunking + embeddings (`sentence-transformers/all-MiniLM-L6-v2`)
+- vector search with FAISS (persisted to disk)
+- answer generation via OpenAI-compatible chat completions
+- web UI at `/`
 
-## Tech Stack
-
-- **Backend**: FastAPI, Python 3.8+
-- **Database**: PostgreSQL
-- **Vector Store**: Pinecone
-- **AI Model**: Groq (Llama)
-- **Embeddings**: Sentence Transformers
-- **Frontend**: HTML, CSS, JavaScript
-
-## Prerequisites
-
-Before setting up the project, make sure you have:
-
-- Python 3.8 or higher
-- PostgreSQL database
-- Pinecone account and API key
-- Groq API key
-
-## Installation
-
-### 1. Clone the Repository
+## 1) Install
 
 ```bash
-git clone <repository-url>
-cd rag-question-answer
-```
-
-### 2. Create Virtual Environment
-
-```bash
-python -m venv venv
-
-# On Windows
-venv\Scripts\activate
-
-# On macOS/Linux
-source venv/bin/activate
-```
-
-### 3. Install Dependencies
-
-```bash
+cd bolt_rag-main
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-### 4. Environment Setup
+## 2) Environment variables
 
-Create a `.env` file in the root directory:
+Create `.env` in `bolt_rag-main/`:
 
 ```env
-# Database Configuration
-DATABASE_URL=postgresql://username:password@localhost:5432/your_database_name
-
-# Pinecone Configuration
-PINECONE_API_KEY=your_pinecone_api_key
-PINECONE_INDEX_NAME=your_index_name
-
-# Groq API Configuration
-GROQ_API_KEY=your_groq_api_key
-
-# Optional: Upload directory (if needed for future features)
+OPENAI_API_KEY=your_openai_key
+# Optional
+OPENAI_MODEL=gpt-4o-mini
+DATABASE_URL=sqlite:///./rag.db
 UPLOAD_DIR=app/uploads
 ```
 
-### 5. Database Setup
-
-#### Create PostgreSQL Database
-
-```sql
-CREATE DATABASE your_database_name;
-```
-
-#### Run Database Migrations
+## 3) Run
 
 ```bash
-# If using Alembic (recommended)
-alembic upgrade head
-
-# Or create tables manually using Python
-python -c "from app.db import engine; from app.models.models import Base; Base.metadata.create_all(bind=engine)"
+uvicorn main:app --reload
 ```
 
-### 6. Pinecone Setup
+Open `http://127.0.0.1:8000`.
 
-1. Create a Pinecone account at [pinecone.io](https://pinecone.io)
-2. Create a new index with:
-   - **Dimensions**: 384
-   - **Metric**: cosine
-   - **Pod Type**: p1.x1 (or starter for free tier)
+## 4) API
 
-### 7. Static Files
+- `GET /health`
+- `POST /upload` (multipart form key: `files`, supports multiple files)
+- `POST /query` with JSON body:
+  ```json
+  {"question": "What does the document say about ...?"}
+  ```
+- `POST /ask-question/` (alias to `/query` for backward compatibility)
+- `GET /download/{source_name}`
 
-Ensure you have the required static files:
+## Notes
 
-```
-static/
-├── bolt-logo.png
-└── bolt_fav.png
-```
-
-## Running the Application
-
-### Development Mode
-
-```bash
-uvicorn main:app --reload --host 0.0.0.0 --port 8000
-```
-
-### Production Mode
-
-```bash
-uvicorn main:app --host 0.0.0.0 --port 8000
-```
-
-### Docker Production Deployment
-
-#### Prerequisites
-- Docker and Docker Compose installed
-- SSL certificates (for HTTPS)
-
-#### Quick Start
-
-1. **Configure Environment**
-   ```bash
-   cp .env.production.template .env.production
-   nano .env.production  # Fill in your API keys and passwords
-   ```
-
-2. **Setup SSL Certificates**
-   ```bash
-   mkdir ssl
-   # Add your SSL certificates:
-   # ssl/cert.pem (SSL certificate)
-   # ssl/key.pem (SSL private key)
-   
-   # Or generate self-signed for testing:
-   openssl req -x509 -newkey rsa:4096 -keyout ssl/key.pem -out ssl/cert.pem -days 365 -nodes
-   ```
-
-3. **Deploy**
-   ```bash
-   ./deploy.sh
-   ```
-
-#### Manual Docker Commands
-
-```bash
-# Build and start services
-docker-compose -f docker-compose.prod.yml up -d
-
-# View logs
-docker-compose -f docker-compose.prod.yml logs -f
-
-# Stop services
-docker-compose -f docker-compose.prod.yml down
-
-# Restart services
-docker-compose -f docker-compose.prod.yml restart
-```
-
-#### Production URLs
-- **HTTPS**: https://localhost (with SSL)
-- **HTTP**: http://localhost (redirects to HTTPS)
-- **Direct API**: http://localhost:8000
-
-The application will be available at:
-- **Local**: http://localhost:8000
-- **Network**: http://your-ip:8000
-
-## API Endpoints
-
-### Health Check
-```
-GET /health
-```
-
-### Test Pinecone Connection
-```
-GET /test-pinecone/
-```
-
-### Ask Question
-```
-POST /ask-question/
-Content-Type: application/json
-
-{
-  "question": "Your question here"
-}
-```
-
-## Project Structure
-
-```
-├── app/
-│   ├── models/
-│   │   └── models.py          # Database models
-│   └── db.py                  # Database configuration
-├── templates/
-│   └── index.html             # Web interface
-├── static/                    # Static files (images, CSS, JS)
-├── main.py                    # FastAPI application
-├── requirements.txt           # Python dependencies
-├── .env                       # Environment variables
-└── README.md                  # This file
-```
+- If `OPENAI_API_KEY` is missing, retrieval still works and the app returns a context-preview fallback instead of an LLM-generated answer.
+- FAISS index is stored at `app/vector.index`.
+- Uploaded files are stored in `app/uploads/`.

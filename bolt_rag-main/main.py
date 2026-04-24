@@ -1,337 +1,347 @@
-from unittest import result
-
-from fastapi import Depends, FastAPI, HTTPException, Request, Query
-from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.orm import Session
-from datetime import datetime   
-from app import db
-from app.models.pydantic_models import QuestionInput, AnswerResponse, AnswerOutput, ThumbsAction
-from app.models.models import DocumentChunk, Feedback
-from sqlalchemy.exc import SQLAlchemyError
-from typing import List
-import openai
-from sentence_transformers import SentenceTransformer
-from pinecone import Pinecone
 import os
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import numpy as np
+import openai
 from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from fastapi.responses import HTMLResponse
-from fastapi.responses import FileResponse
-from typing import List, Optional
-# Load environment variables
-load_dotenv()
-PINECONE_API_KEY = os.getenv("PINECONE_API_KEY")
-PINECONE_INDEX_NAME = os.getenv("PINECONE_INDEX_NAME")
+from sentence_transformers import SentenceTransformer
+from sklearn.feature_extraction.text import HashingVectorizer
+from sklearn.preprocessing import normalize
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-# Setup Pinecone and model
+from app import db
+from app.models.models import DocumentChunk, Feedback
+from app.models.pydantic_models import AnswerOutput, AnswerResponse, QuestionInput, ThumbsAction
+
 try:
-    pc = Pinecone(api_key=PINECONE_API_KEY)
-    index = pc.Index(PINECONE_INDEX_NAME)
-except Exception as e:
-    print("❌ Pinecone Error:", e)
-    index = None
-index = pc.Index(PINECONE_INDEX_NAME)
-model = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
-app = FastAPI(
-    title="RAG Document Intelligence",
-    description="Bolt Junk Removal RAG",
-    version="1.0.0"
-)
+    import faiss  # type: ignore
+except Exception:  # pragma: no cover
+    faiss = None
 
-# Add CORS middleware for ngrok support
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", BASE_DIR / "app" / "uploads"))
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+VECTOR_IDS_PATH = BASE_DIR / "app" / "vector_ids.npy"
+VECTOR_EMBEDDINGS_PATH = BASE_DIR / "app" / "vector_embeddings.npy"
+FAISS_INDEX_PATH = BASE_DIR / "app" / "vector.index"
+
+EMBEDDING_MODEL_NAME = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+HASHING_DIM = int(os.getenv("HASHING_EMBEDDING_DIM", "768"))
+HASHING_VECTORIZER = HashingVectorizer(n_features=HASHING_DIM, alternate_sign=False, norm=None)
+
+try:
+    EMBEDDING_MODEL = SentenceTransformer(EMBEDDING_MODEL_NAME)
+    EMBED_DIM = EMBEDDING_MODEL.get_sentence_embedding_dimension()
+    EMBEDDING_BACKEND = "sentence-transformers"
+except Exception:
+    EMBEDDING_MODEL = None
+    EMBED_DIM = HASHING_DIM
+    EMBEDDING_BACKEND = "hashing-fallback"
+
+openai.api_key = os.getenv("OPENAI_API_KEY")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+
+
+class VectorStore:
+    def __init__(self, dim: int):
+        self.dim = dim
+        self.ids: List[str] = []
+        self.embeddings = np.empty((0, dim), dtype="float32")
+        self.use_faiss = faiss is not None
+        self.index = faiss.IndexFlatIP(dim) if self.use_faiss else None
+
+    @property
+    def ntotal(self) -> int:
+        return len(self.ids)
+
+    def load(self) -> None:
+        if VECTOR_IDS_PATH.exists():
+            self.ids = np.load(VECTOR_IDS_PATH, allow_pickle=True).tolist()
+        if self.use_faiss and FAISS_INDEX_PATH.exists():
+            self.index = faiss.read_index(str(FAISS_INDEX_PATH))
+        elif VECTOR_EMBEDDINGS_PATH.exists():
+            self.embeddings = np.load(VECTOR_EMBEDDINGS_PATH).astype("float32")
+
+    def add(self, ids: List[str], vectors: np.ndarray) -> None:
+        self.ids.extend(ids)
+        if self.use_faiss:
+            self.index.add(vectors)
+        else:
+            self.embeddings = np.vstack([self.embeddings, vectors])
+
+    def search(self, query_vector: np.ndarray, top_k: int) -> Tuple[np.ndarray, np.ndarray]:
+        if self.ntotal == 0:
+            return np.array([[]]), np.array([[]], dtype=int)
+        k = min(top_k, self.ntotal)
+        if self.use_faiss:
+            return self.index.search(query_vector, k)
+
+        sims = np.dot(self.embeddings, query_vector[0])
+        top_idx = np.argsort(-sims)[:k]
+        return sims[top_idx][None, :], top_idx[None, :]
+
+    def persist(self) -> None:
+        np.save(VECTOR_IDS_PATH, np.array(self.ids, dtype=object))
+        if self.use_faiss:
+            faiss.write_index(self.index, str(FAISS_INDEX_PATH))
+        else:
+            np.save(VECTOR_EMBEDDINGS_PATH, self.embeddings)
+
+
+VECTOR_STORE = VectorStore(EMBED_DIM)
+VECTOR_STORE.load()
+
+db.Base.metadata.create_all(bind=db.engine)
+
+app = FastAPI(title="RAG Document Intelligence", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allows all origins including ngrok
+    allow_origins=["*"],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["*"],
     allow_headers=["*"],
 )
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+templates = Jinja2Templates(directory=str(BASE_DIR / "templates"))
 
 
-app.mount("/static", StaticFiles(directory="static"), name="static")
-templates = Jinja2Templates(directory="templates")
+def _chunk_text(text: str, chunk_size: int = 900, overlap: int = 180) -> List[str]:
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return []
+    chunks, start = [], 0
+    while start < len(cleaned):
+        end = min(len(cleaned), start + chunk_size)
+        chunks.append(cleaned[start:end])
+        if end == len(cleaned):
+            break
+        start = max(0, end - overlap)
+    return chunks
+
+
+def _extract_text(file_path: Path, filename: str) -> str:
+    ext = file_path.suffix.lower()
+    if ext in {".txt", ".md", ".csv"}:
+        return file_path.read_text(encoding="utf-8", errors="ignore")
+    if ext == ".pdf":
+        try:
+            from pypdf import PdfReader  # type: ignore
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail="PDF support requires 'pypdf' dependency.") from exc
+        reader = PdfReader(str(file_path))
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+    raise HTTPException(status_code=400, detail=f"Unsupported file type: {Path(filename).suffix.lower()}")
+
+
+def _embed_texts(texts: List[str]) -> np.ndarray:
+    if EMBEDDING_MODEL is not None:
+        vectors = EMBEDDING_MODEL.encode(texts, normalize_embeddings=True)
+        return np.asarray(vectors, dtype="float32")
+
+    matrix = HASHING_VECTORIZER.transform(texts).astype("float32")
+    dense = matrix.toarray()
+    dense = normalize(dense, norm="l2", axis=1)
+    return np.asarray(dense, dtype="float32")
+
+
+def _load_existing_vectors(session: Session) -> None:
+    if VECTOR_STORE.ntotal > 0:
+        return
+    rows = session.query(DocumentChunk).order_by(DocumentChunk.uploaded_at.asc()).all()
+    if not rows:
+        return
+    vectors = _embed_texts([r.text for r in rows])
+    VECTOR_STORE.add([r.id for r in rows], vectors)
+    VECTOR_STORE.persist()
+
+
+def _generate_answer(question: str, context_chunks: List[str]) -> str:
+    if not context_chunks:
+        return "The documents don't contain sufficient information to answer this question."
+    if not openai.api_key:
+        return f"OPENAI_API_KEY missing. Top matching context: {context_chunks[0][:500]}"
+
+    context_text = "\n\n".join(context_chunks)
+    prompt = (
+        "Answer using only the provided context. If answer is unavailable, say so.\n\n"
+        f"Context:\n{context_text}\n\nQuestion:\n{question}"
+    )
+    response = openai.ChatCompletion.create(
+        model=OPENAI_MODEL,
+        temperature=0.1,
+        messages=[
+            {"role": "system", "content": "You are a helpful RAG assistant."},
+            {"role": "user", "content": prompt},
+        ],
+        max_tokens=700,
+    )
+    return response["choices"][0]["message"]["content"].strip()
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    db.Base.metadata.create_all(bind=db.engine)
+    session = db.SessionLocal()
+    try:
+        _load_existing_vectors(session)
+    finally:
+        session.close()
+
 
 @app.get("/", response_class=HTMLResponse)
 def serve_index(request: Request):
     return templates.TemplateResponse("index.html", {"request": request})
 
+
 @app.get("/health")
 def health_check():
-    """Simple health check endpoint"""
     return {
         "status": "healthy",
-        "message": "RAG Question Answer API is running",
-        "timestamp": datetime.utcnow().isoformat()
+        "index_size": VECTOR_STORE.ntotal,
+        "vector_backend": "faiss" if VECTOR_STORE.use_faiss else "numpy-fallback",
+        "openai_configured": bool(openai.api_key),
+        "embedding_backend": EMBEDDING_BACKEND,
+        "timestamp": datetime.utcnow().isoformat(),
     }
 
 
-# Groq LLM setup
-openai.api_key = os.getenv("GROQ_API_KEY")
-openai.api_base = "https://api.groq.com/openai/v1"
+@app.post("/upload")
+async def upload_documents(files: List[UploadFile] = File(...), session: Session = Depends(db.get_db_connection)):
+    uploaded = []
+    for file in files:
+        filename = file.filename or f"upload-{uuid.uuid4().hex}.txt"
+        path = UPLOAD_DIR / filename
+        path.write_bytes(await file.read())
+
+        text = _extract_text(path, filename)
+        chunks = _chunk_text(text)
+        if not chunks:
+            continue
+
+        chunk_ids = [str(uuid.uuid4()) for _ in chunks]
+        vectors = _embed_texts(chunks)
+        VECTOR_STORE.add(chunk_ids, vectors)
+
+        for i, (chunk_id, chunk_text) in enumerate(zip(chunk_ids, chunks), start=1):
+            session.add(
+                DocumentChunk(
+                    id=chunk_id,
+                    source=Path(filename).stem,
+                    text=chunk_text,
+                    page_number=i,
+                    embedding_dim=EMBED_DIM,
+                )
+            )
+
+        uploaded.append({"file": filename, "chunks": len(chunks)})
+
+    if not uploaded:
+        raise HTTPException(status_code=400, detail="No supported file with readable content was uploaded.")
+
+    session.commit()
+    VECTOR_STORE.persist()
+    return {"message": "Documents uploaded and indexed.", "files": uploaded}
 
 
-def generate_answer_with_groq(question: str, context_chunks: List[str]) -> str:
-    if not context_chunks:
-        return "I don't have any relevant information in the uploaded documents to answer this question."
+@app.post("/query", response_model=AnswerResponse)
+def query_documents(input_data: QuestionInput, session: Session = Depends(db.get_db_connection)):
+    if VECTOR_STORE.ntotal == 0:
+        raise HTTPException(status_code=400, detail="No indexed documents. Upload files first.")
 
+    query_vector = _embed_texts([input_data.question])
+    scores, indices = VECTOR_STORE.search(query_vector, 6)
+    matched_ids = [VECTOR_STORE.ids[i] for i in indices[0] if 0 <= i < len(VECTOR_STORE.ids)]
+    if not matched_ids:
+        raise HTTPException(status_code=404, detail="No relevant documents found.")
 
-    context = "\n\n".join(context_chunks)
-    prompt = f"""You are a world-class strategic advisor for junk removal businesses. You are trained on internal playbooks, SOPs, and performance documents. Your job is to answer questions using ONLY the CONTEXT provided below. All answers must be direct, deeply informed, and packed with real-world examples, industry-specific metrics, and implementation guidance.
+    rows = session.query(DocumentChunk).filter(DocumentChunk.id.in_(matched_ids)).all()
+    row_map = {r.id: r for r in rows}
 
-### YOUR MISSION:
-You are preparing a leadership briefing for a $10M+ junk removal company seeking strategic clarity. Your answers must reflect executive-level insight and draw exclusively from the provided documents.
+    answers: List[AnswerOutput] = []
+    contexts: List[str] = []
+    sources = set()
+    for pos, chunk_id in enumerate(matched_ids):
+        row = row_map.get(chunk_id)
+        if not row:
+            continue
+        score = float(scores[0][pos]) if pos < len(scores[0]) else 0.0
+        answers.append(AnswerOutput(content=row.text, source=row.source, source_document=row.source, score=score))
+        contexts.append(row.text)
+        sources.add(row.source)
 
-### RULES (Do NOT break):
-1. Read the CONTEXT carefully and extract only the most relevant, actionable insights.
-2. Read the QUESTION carefully and ensure your answer is directly relevant to it.
-3. Use **specific solid examples from the documents** — include company names, roles, KPIs, events, or initiatives like “505-Junk's 7-year RCMP Toy Drive” or “90%+ waste tech scores”.
-4. Tie all content to the **junk removal industry** — highlight sector-specific challenges (e.g., seasonal swings, route optimization, hoarding response, etc.).
-5. Synthesize across multiple sections if needed — merge ideas from audit templates, SOPs, strategy guides, etc.
-6. Deliver **clear, step-by-step recommendations or behaviors** when action is needed (e.g., time blocking, leadership rhythms, training methods).
-7. Avoid any generic statements, summaries, or filler. Stay grounded in the documents.
-8. If the question cannot be answered using the context, reply with:
-   ❗ “The documents don't contain sufficient information to answer this question.”
-9. If the question involves KPIs, budget, SOPs, hours, or time tracking, always:
-   - Provide **precise numbers from the context** (e.g., total hours, weekly average)
-   - Clearly **show the formula** or calculation steps
-   - Recommend **1-2 leadership behaviors** tied to the metric
-   - Propose a **SOP or system change** if improvement is needed
-   - End with a concise, confident **final answer** (e.g., "The final weekly average is 320.83 hours.")
-10. If the question involves productivity, deep work, or time audits:
-   - Identify **energy rating** per task (Energizing, Neutral, Draining) from context.
-   - Extract and correlate **task value ($ to $$$$)** and **achieved outcomes (e.g., GP, hours logged)**.
-   - Detect trends: Which tasks are energizing? Which are draining?
-   - Apply the **Prioritization Framework**:
-     - Schedule Energizing + High-Value tasks during peak energy hours.
-     - Batch Draining or Neutral tasks in low-focus slots.
-   - Recommend time blocking, energy recovery strategies, or SOP adjustments.
-   - Final output should state: 
-     - The trend in energy ratings
-     - A specific and solid example
-     - Optimization recommendations
-
-11. If referencing any structured framework (e.g., GSR Meeting, Vivid Vision, Accountability Chart), output the FULL structure with labeled sections and implementation detail.
-
-12. If the content touches Vivid Vision:
-   - Include complete sections: Culture, Metrics, Market Position, Systems, People, Leadership.
-   - Use sensory-rich and specific examples from the docs.
-   - Follow 3-Year Vision/Painted Picture formats if provided.
-
-13. For every procedural answer, label who owns what:
-   - Use “Leadership Responsibility” for strategic roles.
-   - Use “Team Contributor Task” for executional duties.
-   - Resolve role ambiguity using SOPs or role charts in context.
-
-14. Use structured formatting when showing frameworks or templates:
-   - Use tables, headings, or indented bullets.
-   - Examples: GSR Meetings, SOP steps, Weekly Rhythm, Accountability Charts, KPI Reports.
-
-### CONTEXT:
-{context}
-
-### QUESTION:
-{question}
-
-### FINAL ANSWER:
-Write like you're briefing the CEO. Include quotes, numbers, exact SOPs, or leadership behaviors from the documents when possible. Be crisp, credible, and correct.
-return the output in html format.
-Convert the following text into clean, properly structured HTML.
-
-Please follow these strict formatting rules:
-
-1. Use <h1>, <h2>, <h3>, etc., for any line that starts with #, ##, ###, etc.
-2. Use <strong>...</strong> for any text surrounded by one or more asterisks (*) on both sides — including *, **, or ***.
-3. Use <ol> and <li> tags for all numbered lists (lines starting with "1.", "2.", etc.). DO NOT use <ul> under any condition.
-4. Wrap all regular text (non-heading, non-list) in <p> tags to ensure readability and structure.
-5. Make the output clean, properly indented, and visually presentable as raw HTML.
-6. Maintain original content meaning and section groupings.
-
-Ensure the final result is in pure HTML format and follows all the above instructions precisely.
-
-"""
-
-    response = openai.ChatCompletion.create(
-        model="meta-llama/llama-4-scout-17b-16e-instruct",
-        messages=[
-            {"role": "system", "content": "You are a senior strategy analyst who extracts operational insights from internal documents. Prioritize precision, synthesis, industry relevance, and specific examples."},
-            {"role": "user", "content": prompt}
-        ],
-        temperature=0.1,
-        seed=42,
-        frequency_penalty=0.0,
-        presence_penalty=0.0,
-        max_tokens=3000
+    final_answer = _generate_answer(input_data.question, contexts)
+    return AnswerResponse(
+        question=input_data.question,
+        final_answer=final_answer,
+        answers=answers,
+        source_document=f"Sources: {', '.join(sorted(sources))}" if sources else "Unknown Document",
     )
-    return response["choices"][0]["message"]["content"].strip()
 
 
 @app.post("/ask-question/", response_model=AnswerResponse)
-def ask_question(input_data: QuestionInput, db: Session = Depends(db.get_db_connection)):
-    try:
-        query_embedding = model.encode(input_data.question).tolist()
+def ask_question_alias(input_data: QuestionInput, session: Session = Depends(db.get_db_connection)):
+    return query_documents(input_data, session)
 
-        # Search Pinecone
-        if index is None:
-            raise HTTPException(
-        status_code=500,
-        detail="Pinecone is not initialized. Check API key and index name."
-    )
-
-            search_result = index.query(
-            vector=query_embedding,
-            top_k=25,
-            include_metadata=False
-            )
-            matches = search_result.matches if hasattr(search_result, "matches") else []
-            
-            matched_ids = [match["id"] for match in matches]
-
-        # If no match OR very low score (greeting, vague question etc.)
-            if not matched_ids or all(match.get("score", 0.0) < 0.35 for match in matches):
-            # Check if input is generic greeting
-                generic_inputs = {"hi", "hello", "hey", "how are you", "who are you", "what can you do"}
-            lower_q = input_data.question.lower().strip()
-
-            if lower_q in generic_inputs:
-                final_answer = "Hi, I am an AI assistant from Bolt Junk Removal. How can I assist you today?"
-                return AnswerResponse(
-                    question=input_data.question,
-                    final_answer=final_answer,
-                    answers=[],
-                    source_document="System Response"
-                )
-            else:
-                raise HTTPException(status_code=400, detail="""Apologies, but that question seems too general or outside my trained scope based on internal documents. Here are some ways I can provide more helpful answers:
-                - "What follow-up processes should managers implement after GSR meetings?"
-                - "Can you give a detailed example of a weekly rhythm using the GSR framework?"
-                - "How should a junk removal leadership team structure Vivid Vision planning?"
-                Try rephrasing your question with specific business context or terminology from our playbooks — I'm here to deliver executive-level insights!""")
-
-        # Process matched vectors - get chunks directly from DocumentChunk table
-            results = db.query(DocumentChunk).filter(DocumentChunk.id.in_(matched_ids)).all()
-
-            if not results:
-                raise HTTPException(status_code=404, detail="No matching documents found.")
-
-        answers = []
-        chunks = []
-        source_documents = set()  # Use set to avoid duplicates
-
-        for chunk_row in result:
-            source_documents.add(chunk_row.source)
-            
-            answers.append(AnswerOutput(
-                content=chunk_row.text,
-                source=chunk_row.source,
-                source_document=chunk_row.source,
-                score=0.0  # You can add match.get("score") here if needed
-            ))
-            chunks.append(chunk_row.text)
-
-        # Convert set to sorted list for consistent display
-        all_source_documents = sorted(list(source_documents))
-
-        final_answer = generate_answer_with_groq(input_data.question, chunks)
-        return AnswerResponse(
-            question=input_data.question,
-            final_answer=final_answer,
-            answers=answers,
-            source_document=f"Sources: {', '.join(all_source_documents[:4])}"  # Show all sources
-        )
-
-    except HTTPException as he:
-        raise he
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Internal error: {str(e)}")
 
 @app.get("/download/{source_name}")
 async def download_file(source_name: str):
-    """Download file by searching in uploads directory"""
-    upload_dir = os.getenv("UPLOAD_DIR", "app/uploads")
-    
-    # Search for file with this source name
-    possible_extensions = ['.pdf', '.docx', '.xlsx', '.pptx']
-    
-    for ext in possible_extensions:
-        file_path = os.path.join(upload_dir, f"{source_name}{ext}")
-        if os.path.exists(file_path):
-            return FileResponse(
-                path=file_path,
-                filename=f"{source_name}{ext}",
-                media_type='application/octet-stream'
-            )
-    
+    for ext in [".pdf", ".txt", ".md", ".csv"]:
+        fp = UPLOAD_DIR / f"{source_name}{ext}"
+        if fp.exists():
+            return FileResponse(path=fp, filename=fp.name, media_type="application/octet-stream")
     raise HTTPException(status_code=404, detail="File not found")
 
 
 @app.post("/feedback/")
-async def feedback(payload: ThumbsAction,db: Session = Depends(db.get_db_connection)):
-    if payload.comment == "":
-        status = True
-    else:
-        status = False
-      
-
-    feedback_entry = Feedback(
+async def feedback(payload: ThumbsAction, session: Session = Depends(db.get_db_connection)):
+    item = Feedback(
         question=payload.question,
         answer=payload.answer,
-        status=status,
-        comments=payload.comment,
+        status=payload.comment in (None, ""),
+        comments=payload.comment or "",
         created_at=datetime.utcnow(),
-        updated_at=datetime.utcnow()
+        updated_at=datetime.utcnow(),
     )
-
     try:
-        db.add(feedback_entry)
-        db.commit()
-        db.refresh(feedback_entry)
-    except SQLAlchemyError as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        session.add(item)
+        session.commit()
+        session.refresh(item)
+    except SQLAlchemyError as exc:
+        session.rollback()
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    return {
-        "message": "Feedback received",
-        "data": {
-            "id": feedback_entry.id,
-            "question": feedback_entry.question,
-            "answer": feedback_entry.answer,
-            "status": feedback_entry.status,
-            "comments": feedback_entry.comments,
-            "created_at": feedback_entry.created_at,
-            "updated_at": feedback_entry.updated_at,
-        }
-    }
+    return {"message": "Feedback received", "id": item.id}
 
 
 @app.get("/feedbacks/")
-async def get_feedbacks(status: Optional[bool] = Query(None), db: Session = Depends(db.get_db_connection)):
-    """
-    Fetch feedback entries optionally filtered by status.
-    - If `status` query param is provided (true or false), filter results by status.
-    - Otherwise, return all feedback entries.
-    """
-    query = db.query(Feedback)
-
+async def get_feedbacks(status: Optional[bool] = Query(None), session: Session = Depends(db.get_db_connection)):
+    query = session.query(Feedback)
     if status is not None:
         query = query.filter(Feedback.status == status)
-
-    feedbacks = query.all()
-
-    # Prepare a list of responses, excluding or including fields as needed.
-    results = []
-    for fb in feedbacks:
-        results.append({
-            "id": fb.id,
-            "question": fb.question,
-            "answer": fb.answer,
-            "status": fb.status,
-            "comments": fb.comments,
-            "created_at": fb.created_at,
-            "updated_at": fb.updated_at,
-        })
-
+    rows = query.order_by(Feedback.created_at.desc()).all()
     return {
-        "count": len(results),
-        "data": results
+        "count": len(rows),
+        "data": [
+            {
+                "id": r.id,
+                "question": r.question,
+                "answer": r.answer,
+                "status": r.status,
+                "comments": r.comments,
+                "created_at": r.created_at,
+                "updated_at": r.updated_at,
+            }
+            for r in rows
+        ],
     }
