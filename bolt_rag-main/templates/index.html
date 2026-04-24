@@ -774,6 +774,12 @@ html, body {
     <div class="flex-container">
       <div class="flex-child">
           <div class="container">
+            <div class="upload-section">
+              <div class="section-title">Upload Documents</div>
+              <input id="fileInput" type="file" multiple accept=".pdf,.txt,.md,.csv" />
+              <button id="uploadBtn" class="upload-btn" type="button">Upload</button>
+              <div id="uploadStatus" class="mt-2"></div>
+            </div>
             <div class="chat-messages" id="chatMessages">
                 <div class="empty-state">
                   <i class="fas fa-robot"></i>
@@ -883,6 +889,37 @@ html, body {
     
     return `Sources: ${downloadLinks}`;
 }
+
+    const fileInput = document.getElementById('fileInput');
+    const uploadBtn = document.getElementById('uploadBtn');
+    const uploadStatus = document.getElementById('uploadStatus');
+
+    uploadBtn.addEventListener('click', async () => {
+      if (!fileInput.files.length) {
+        uploadStatus.innerHTML = '<div class="status-message status-error">Please select at least one file.</div>';
+        return;
+      }
+
+      const formData = new FormData();
+      Array.from(fileInput.files).forEach(file => formData.append('files', file));
+
+      uploadBtn.disabled = true;
+      uploadBtn.innerText = 'Uploading...';
+      uploadStatus.innerHTML = '';
+
+      try {
+        const response = await fetch('/upload', { method: 'POST', body: formData });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || 'Upload failed');
+
+        uploadStatus.innerHTML = `<div class="status-message status-success">Indexed ${data.files.length} file(s) successfully.</div>`;
+      } catch (err) {
+        uploadStatus.innerHTML = `<div class="status-message status-error">${err.message}</div>`;
+      } finally {
+        uploadBtn.disabled = false;
+        uploadBtn.innerText = 'Upload';
+      }
+    });
 
     // Question form
     const questionForm = document.getElementById('questionForm');
